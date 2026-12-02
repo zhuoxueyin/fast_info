@@ -50,6 +50,7 @@ const routes: RouteRecordRaw[] = [
       { path: 'subs/new', component: () => import('@/pages/m/MobileNewSub.vue'), name: 'm-sub-new', meta: { auth: true } },
       { path: 'subs/edit/:id', component: () => import('@/pages/m/MobileNewSub.vue'), name: 'm-sub-edit', meta: { auth: true }, props: true },
       { path: 'login', component: () => import('@/pages/m/MobileLogin.vue'), name: 'm-login' },
+      { path: 'register', component: () => import('@/pages/m/MobileRegister.vue'), name: 'm-register' },
       // 沉浸阅读：隐藏底 tab + 顶 header
       {
         path: 'items/:id',
