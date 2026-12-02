@@ -9,6 +9,10 @@
       </button>
       <p v-if="error" class="text-red-500 text-sm mt-2 text-center">{{ error }}</p>
     </div>
+    <p class="mt-4 text-sm text-slate-500 text-center">
+      没有账号?
+      <router-link to="/m/register" class="text-emerald-600 hover:underline">立即注册</router-link>
+    </p>
   </div>
 </template>
 
