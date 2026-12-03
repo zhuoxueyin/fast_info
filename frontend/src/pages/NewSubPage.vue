@@ -261,6 +261,7 @@ import {
   NInput, NInputNumber, NButton, NSelect, NCheckbox, NCheckboxGroup, NModal, useMessage,
 } from 'naive-ui'
 import { parseSub, createSub, getSub, patchSub, deleteSub, api } from '@/lib/api'
+import { cstHourToUtc, utcHourToCst } from '@/lib/cronTz'
 
 const route = useRoute()
 const router = useRouter()
@@ -490,11 +491,12 @@ function parseCronToFreq(cron: string | undefined | null): {
     const dow = parts[4]
     if (Number.isNaN(mm) || Number.isNaN(hh)) return fallback
     if (dow === '*') {
-      return { mode: 'daily', hour: hh, minute: mm, weeklyDay: 1, interval_min: 60 }
+      // ⚠️ cron 存的是 UTC,界面要显示北京时间 → 后端「0 4 * * *」= 北京 12 点
+      return { mode: 'daily', hour: utcHourToCst(hh), minute: mm, weeklyDay: 1, interval_min: 60 }
     }
     const dowNum = parseInt(dow)
     if (!Number.isNaN(dowNum)) {
-      return { mode: 'weekly', hour: hh, minute: mm, weeklyDay: dowNum, interval_min: 60 }
+      return { mode: 'weekly', hour: utcHourToCst(hh), minute: mm, weeklyDay: dowNum, interval_min: 60 }
     }
   }
   return fallback
@@ -507,10 +509,11 @@ function buildCronExpr(): string {
     return '*/5 * * * *'
   }
   if (form.value.freq_mode === 'daily') {
-    return `${m} ${h} * * *`
+    // 界面是北京时间,后端 cron 存 UTC → 写回要减 8 小时
+    return `${m} ${cstHourToUtc(h)} * * *`
   }
   if (form.value.freq_mode === 'weekly') {
-    return `${m} ${h} * * ${form.value.weeklyDay}`
+    return `${m} ${cstHourToUtc(h)} * * ${form.value.weeklyDay}`
   }
   // interval: 用每分钟跑的兜底 cron，真正间隔由 interval_min 控制
   return '* * * * *'

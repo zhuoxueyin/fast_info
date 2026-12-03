@@ -239,6 +239,52 @@ import { ref, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ChevronLeft } from 'lucide-vue-next'
 import { api, parseSub, createSub, getSub, patchSub } from '@/lib/api'
+import { cstHourToUtc, utcHourToCst } from '@/lib/cronTz'
+
+type FreqMode = 'realtime' | 'daily' | 'weekly' | 'interval'
+
+/**
+ * cron → 频率档位。⚠️ cron 存的是 UTC,界面显示要转北京时间。
+ * 与桌面版 NewSubPage.parseCronToFreq 保持一致(唯一实现语义,行为对齐)。
+ */
+function parseCronToFreq(cron: string | undefined | null): {
+  mode: FreqMode
+  hour: number
+  minute: number
+  weeklyDay: number
+  interval_min: number
+} {
+  const fallback = { mode: 'daily' as FreqMode, hour: 9, minute: 0, weeklyDay: 1, interval_min: 60 }
+  if (!cron || typeof cron !== 'string') return fallback
+  const c = cron.trim()
+  const m1 = c.match(/^\*\/(\d+)\s+\*\s+\*\s+\*\s+\*$/)
+  if (m1) {
+    return { mode: 'realtime', hour: 9, minute: 0, weeklyDay: 1, interval_min: parseInt(m1[1]) || 5 }
+  }
+  if (c === '* * * * *') {
+    return { mode: 'interval', hour: 9, minute: 0, weeklyDay: 1, interval_min: 60 }
+  }
+  const m2 = c.match(/^(\d+)\s+\*\/(\d+)\s+\*\s+\*\s+\*$/)
+  if (m2) {
+    const stepHours = parseInt(m2[2]) || 1
+    return { mode: 'interval', hour: 0, minute: parseInt(m2[1]) || 0, weeklyDay: 1, interval_min: stepHours * 60 }
+  }
+  const parts = c.split(/\s+/)
+  if (parts.length === 5) {
+    const mm = parseInt(parts[0])
+    const hh = parseInt(parts[1])
+    const dow = parts[4]
+    if (Number.isNaN(mm) || Number.isNaN(hh)) return fallback
+    if (dow === '*') {
+      return { mode: 'daily', hour: utcHourToCst(hh), minute: mm, weeklyDay: 1, interval_min: 60 }
+    }
+    const dowNum = parseInt(dow)
+    if (!Number.isNaN(dowNum)) {
+      return { mode: 'weekly', hour: utcHourToCst(hh), minute: mm, weeklyDay: dowNum, interval_min: 60 }
+    }
+  }
+  return fallback
+}
 
 const route = useRoute()
 const router = useRouter()
@@ -349,8 +395,9 @@ function buildCronExpr(): string {
   const h = Number.isFinite(form.value.hour) ? form.value.hour : 9
   const m = Number.isFinite(form.value.minute) ? form.value.minute : 0
   if (form.value.freq_mode === 'realtime') return '*/5 * * * *'
-  if (form.value.freq_mode === 'daily') return `${m} ${h} * * *`
-  if (form.value.freq_mode === 'weekly') return `${m} ${h} * * ${form.value.weeklyDay}`
+  // 界面是北京时间,后端 cron 存 UTC → 写回要减 8 小时
+  if (form.value.freq_mode === 'daily') return `${m} ${cstHourToUtc(h)} * * *`
+  if (form.value.freq_mode === 'weekly') return `${m} ${cstHourToUtc(h)} * * ${form.value.weeklyDay}`
   return '* * * * *'
 }
 
@@ -383,14 +430,19 @@ async function onGenerate() {
     if (typeof parsed?.minute === 'number') form.value.minute = parsed.minute
     if (typeof parsed?.weeklyDay === 'number') form.value.weeklyDay = parsed.weeklyDay
     if (typeof parsed?.interval_min === 'number') form.value.interval_min = parsed.interval_min
-    // 兼容后端可能只返回 cron_expr
-    if (parsed?.cron_expr && !parsed?.freq_mode) {
-      const m = /^(\d+)\s+(\d+)\s+\*\s+\*\s+\*$/.exec(parsed.cron_expr)
-      if (m) {
-        form.value.freq_mode = 'daily'
-        form.value.minute = parseInt(m[1])
-        form.value.hour = parseInt(m[2])
-      }
+    // 后端主要返回 cron_expr / interval_min(不返回 freq_mode/hour),
+    // 所以这里必须自己解析 cron,否则频率永远停在默认值。
+    // ⚠️ cron 存的是 UTC → 界面显示要转北京时间
+    if (parsed?.interval_min > 0) {
+      form.value.freq_mode = parsed.interval_min <= 5 ? 'realtime' : 'interval'
+      form.value.interval_min = parsed.interval_min
+    } else if (parsed?.cron_expr) {
+      const freq = parseCronToFreq(parsed.cron_expr)
+      form.value.freq_mode = freq.mode
+      form.value.hour = freq.hour
+      form.value.minute = freq.minute
+      form.value.weeklyDay = freq.weeklyDay
+      if (freq.interval_min) form.value.interval_min = freq.interval_min
     }
     step.value = 2
   } catch (e: any) {
@@ -464,17 +516,18 @@ onMounted(async () => {
       }
       if (sub.cron_expr) {
         // 简单解析: m h * * * → daily h:m
+        // ⚠️ cron 存 UTC → 界面显示转北京时间
         const m = /(\d+) (\d+) \* \* \*/.exec(sub.cron_expr || '')
         if (m) {
           form.value.freq_mode = 'daily'
           form.value.minute = parseInt(m[1])
-          form.value.hour = parseInt(m[2])
+          form.value.hour = utcHourToCst(parseInt(m[2]))
         }
         const w = /(\d+) (\d+) \* \* (\d+)/.exec(sub.cron_expr || '')
         if (w) {
           form.value.freq_mode = 'weekly'
           form.value.minute = parseInt(w[1])
-          form.value.hour = parseInt(w[2])
+          form.value.hour = utcHourToCst(parseInt(w[2]))
           form.value.weeklyDay = parseInt(w[3])
         }
       }

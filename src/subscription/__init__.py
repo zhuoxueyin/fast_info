@@ -382,10 +382,15 @@ async def parse_nl_to_subscription(
     except Exception as e:
         print(f"[parse_nl] LLM 调用失败,使用默认解析: {type(e).__name__}: {str(e)[:100]}")
 
+    llm_failed = parsed is None
     if parsed is None:
+        # LLM 失败(rate limit / 超时 / 坏 JSON)→ 纯规则兜底。
+        # ⚠️ 旧版这里 keywords 用整句正则切、cron 硬编码 "0 9 * * *",
+        #    导致「LLM 挂一次 → 用户说12点却跑9点 + 关键词全是时间词残渣」。
+        #    现在:时间/间隔由 nl_rules 规则解析,关键词由规则抽实体。
         parsed = {
             "title": nl_query[:15],
-            "keywords": re.findall(r"[\u4e00-\u9fffA-Za-z0-9]+", nl_query)[:5],
+            "keywords": [],
             "sources": ["all"],
             "categories_l1": [],
             "categories_l2": [],
@@ -422,8 +427,8 @@ async def parse_nl_to_subscription(
     # 兜底:LLM 没返回 keywords 时,从 nl_query 抽实体词
     if not parsed["keywords"]:
         try:
-            from retrieval.topic_search import extract_core_terms
-            fallback_kws = extract_core_terms(nl_query, parsed)
+            from subscription.nl_rules import extract_entities_by_rule
+            fallback_kws = extract_entities_by_rule(nl_query)
             if fallback_kws:
                 parsed["keywords"] = fallback_kws
         except Exception:
@@ -444,6 +449,27 @@ async def parse_nl_to_subscription(
             ents = [e for e in ents if e not in {"每天", "每日", "实时", "热点", "热搜", "要闻", "订阅", "推送"}]
             if ents:
                 parsed["track_entity"] = max(ents, key=len)
+
+    # ============================================================
+    # 🛡️ 规则校正(唯一时间真相源)
+    # ============================================================
+    # LLM 路径和 fallback 路径都走这里,保证行为一致:
+    #   - LLM 限流挂掉 → fallback 也能按用户说的时间跑(不再固定 9 点)
+    #   - LLM 把「每天12点」理解成 12:00 本地 → 强制按北京时间转 UTC
+    #   - LLM 把时间词塞进 keywords → 清洗掉
+    try:
+        from subscription.nl_rules import apply_nl_schedule_rules, clean_keywords_by_rule
+        parsed = apply_nl_schedule_rules(
+            parsed, nl_query, force=llm_failed or bool(parsed.get("interval_min"))
+        )
+        # 关键词清洗(只在含时间表达时才动手,避免误伤正常别名)
+        if parsed.get("keywords"):
+            cleaned_kws = clean_keywords_by_rule(parsed["keywords"], nl_query)
+            # 全被清空 → 用规则抽的兜底,别让订阅变成空关键词
+            if cleaned_kws or not parsed["keywords"]:
+                parsed["keywords"] = cleaned_kws
+    except Exception as e:
+        print(f"[parse_nl] 规则校正失败(忽略): {type(e).__name__}: {str(e)[:100]}")
 
     # 热点榜单兜底:NL/LLM 元词 → match_mode=hot(不靠 keywords 硬过滤)
     if should_use_hot_mode(nl_query, parsed):

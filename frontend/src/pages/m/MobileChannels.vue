@@ -140,6 +140,7 @@ import { useRouter } from 'vue-router'
 import { Plus, Mail, ChevronRight, Trash2 } from 'lucide-vue-next'
 import { useMessage } from 'naive-ui'
 import { api, deleteSub } from '@/lib/api'
+import { utcHourToCst } from '@/lib/cronTz'
 import type { Subscription } from '@/types/api'
 import { coverTone, formatRemain } from '@/lib/mobile-ui'
 
@@ -152,6 +153,12 @@ function scheduleLabel(s: Subscription) {
   if (s.interval_min) return `每 ${s.interval_min}m`
   // interval 模式在存储中可能 cron_expr='* * * * *',还原为"实时"
   if (s.cron_expr === '* * * * *') return '实时'
+  // ⚠️ cron 存 UTC → 显示转北京时间
+  const m = /^(\d+)\s+(\d+)\s+\*\s+\*\s+\*$/.exec(s.cron_expr || '')
+  if (m) {
+    const hour = utcHourToCst(parseInt(m[2], 10))
+    return `每天 ${String(hour).padStart(2, '0')}:${String(parseInt(m[1], 10)).padStart(2, '0')}`
+  }
   return s.cron_expr || '定时'
 }
 
