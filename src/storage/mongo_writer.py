@@ -17,6 +17,7 @@ from dataclasses import asdict
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import MongoClient, ASCENDING, DESCENDING
 from pymongo.errors import DuplicateKeyError
+from bson import ObjectId
 
 DEFAULT_URL = os.environ.get("MONGO_URL", "mongodb://127.0.0.1:27017")
 DEFAULT_DB = os.environ.get("MONGO_DB", "fastinfo")
@@ -468,68 +469,83 @@ def get_user_inbox(
     page: int = 1,
     page_size: int = 20,
 ) -> dict:
-    """聚合 subscriptions_delivered + items,带订阅名/类目/发布时间"""
+    """聚合 subscriptions_delivered + items,带订阅名/类目/发布时间
+
+    ⚠️ 性能(2026-12-03 重写):
+      旧实现用 `$lookup` + `$expr` + `$or` 在 items(6.3 万条)上做关联,
+      `$expr` 无法走索引 → 每个 delivered 文档全表扫一次 items,
+      admin 有 4595 条 delivered → 2.9 亿次比较,**单次请求跑 >300s**,
+      前端直接超时 → 「晨报信封」页面永远空白。
+
+      新实现:两阶段(全部走索引)
+        阶段1:subscriptions_delivered 按 (user_id, delivered_at) 索引取本页窗口
+        阶段2:用收集到的 item_id / subscription_id 批量 $in 查 items / subscriptions
+      复杂度从 O(delivered × items) 降到 O(delivered + items_hit)。
+    """
     db = get_db()
     match: dict = {"user_id": user_id}
     if subscription_id:
         match["subscription_id"] = subscription_id
 
-    pipeline: list[dict] = [
-        {"$match": match},
-        # item_id 是 string,items._id 是 ObjectId,需要转换才能 join
-        {"$lookup": {
-            "from": "items",
-            "let": {"iid": "$item_id"},
-            "pipeline": [
-                {"$match": {"$expr": {"$or": [
-                    {"$eq": ["$_id", {"$toObjectId": "$$iid"}]},
-                    {"$eq": [{"$toString": "$_id"}, "$$iid"]},
-                    {"$eq": ["$id", "$$iid"]},
-                    {"$eq": ["$url_hash", "$$iid"]},
-                ]}}}
-            ],
-            "as": "item",
-        }},
-        {"$unwind": {"path": "$item", "preserveNullAndEmptyArrays": True}},
-        {"$lookup": {
-            "from": "subscriptions",
-            "let": {"sid": "$subscription_id"},
-            "pipeline": [
-                {"$match": {"$expr": {"$or": [
-                    {"$eq": ["$_id", {"$toObjectId": "$$sid"}]},
-                    {"$eq": [{"$toString": "$_id"}, "$$sid"]},
-                ]}}}
-            ],
-            "as": "sub",
-        }},
-        {"$unwind": {"path": "$sub", "preserveNullAndEmptyArrays": True}},
-    ]
+    # ---- 阶段 0:真实总数(走 ix_user_delivered 索引,毫秒级) ----
+    # ⚠️ 不能用窗口长度当 total —— 窗口封顶 1000,总数会被截断。
+    total_delivered = db["subscriptions_delivered"].count_documents(match)
 
-    if category:
-        pipeline.append({"$match": {"item.category": category}})
+    # ---- 阶段 1:取本页的 delivered 窗口(走 ix_user_delivered 索引) ----
+    # 注意:先取窗口再关联,避免把 4595 条全量展开。
+    base_pipeline: list[dict] = [{"$match": match}]
+    base_pipeline.append({"$sort": {"delivered_at": -1}})
+    base_pipeline.append({"$limit": 1000})
 
-    if sort == "relevance":
-        pipeline.append({"$sort": {"item.relevance": DESCENDING, "delivered_at": DESCENDING}})
-    elif sort == "time":
-        pipeline.append({"$sort": {"delivered_at": DESCENDING}})
-    else:
-        pipeline.append({"$sort": {"delivered_at": DESCENDING}})
+    delivered_docs = list(db["subscriptions_delivered"].aggregate(base_pipeline))
+    if not delivered_docs:
+        return _serialize_datetimes({"items": [], "total": 0, "page": page, "page_size": page_size})
 
-    total_pipeline = pipeline + [{"$count": "n"}]
-    total = 0
-    total_docs = list(db["subscriptions_delivered"].aggregate(total_pipeline))
-    if total_docs:
-        total = total_docs[0].get("n", 0)
+    # ---- 阶段 2:批量关联(全部走 _id 索引) ----
+    item_ids_raw = [d.get("item_id") for d in delivered_docs if d.get("item_id")]
+    sub_ids_raw = [d.get("subscription_id") for d in delivered_docs if d.get("subscription_id")]
 
-    skip = (page - 1) * page_size
-    pipeline.append({"$skip": skip})
-    pipeline.append({"$limit": page_size})
+    def _to_oid_list(raw_list: list) -> list:
+        out = []
+        for v in raw_list:
+            try:
+                out.append(ObjectId(str(v)))
+            except Exception:
+                pass
+        return out
 
-    items = []
-    for doc in db["subscriptions_delivered"].aggregate(pipeline):
-        item = doc.get("item") or {}
-        sub = doc.get("sub") or {}
-        items.append({
+    item_by_id: dict = {}
+    if item_ids_raw:
+        item_oids = _to_oid_list(item_ids_raw)
+        if item_oids:
+            for it in db["items"].find({"_id": {"$in": item_oids}}):
+                item_by_id[str(it.get("_id"))] = it
+        # 兜底:item_id 可能存的是 url_hash / id 字符串(非 ObjectId)
+        leftover = [v for v in item_ids_raw if str(v) not in item_by_id]
+        if leftover:
+            for it in db["items"].find({"$or": [
+                {"url_hash": {"$in": leftover}},
+                {"id": {"$in": leftover}},
+            ]}):
+                item_by_id[str(it.get("url_hash") or it.get("id"))] = it
+                item_by_id[str(it.get("_id"))] = it
+
+    sub_by_id: dict = {}
+    if sub_ids_raw:
+        sub_oids = _to_oid_list(sub_ids_raw)
+        if sub_oids:
+            for s in db["subscriptions"].find({"_id": {"$in": sub_oids}}):
+                sub_by_id[str(s.get("_id"))] = s
+
+    # ---- 组装 ----
+    rows: list[dict] = []
+    for doc in delivered_docs:
+        item = item_by_id.get(str(doc.get("item_id"))) or {}
+        sub = sub_by_id.get(str(doc.get("subscription_id"))) or {}
+        item_cat = item.get("category") or item.get("category_l1")
+        if category and item_cat != category:
+            continue
+        rows.append({
             "delivered_at": doc.get("delivered_at"),
             "subscription_id": str(doc.get("subscription_id")),
             "subscription_title": sub.get("title"),
@@ -538,7 +554,7 @@ def get_user_inbox(
                 "title": item.get("title"),
                 "summary": item.get("summary"),
                 "key_points": item.get("key_points") or [],
-                "category": item.get("category"),
+                "category": item_cat,
                 "source": item.get("source"),
                 "url": item.get("url"),
                 "relevance": item.get("relevance"),
@@ -546,6 +562,15 @@ def get_user_inbox(
                 "tags": item.get("tags") or [],
             },
         })
+
+    total = total_delivered
+    if sort == "relevance":
+        rows.sort(key=lambda r: (r["item"].get("relevance") or 0), reverse=True)
+    else:
+        rows.sort(key=lambda r: str(r.get("delivered_at") or ""), reverse=True)
+
+    skip = (page - 1) * page_size
+    items = rows[skip:skip + page_size]
     return _serialize_datetimes({"items": items, "total": total, "page": page, "page_size": page_size})
 
 
