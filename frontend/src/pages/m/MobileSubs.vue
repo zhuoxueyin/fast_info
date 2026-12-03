@@ -19,7 +19,7 @@
         </div>
         <div class="text-xs text-slate-500 mt-1 line-clamp-1">{{ s.nl_query }}</div>
         <div class="flex items-center gap-2 mt-2 text-xs text-slate-500">
-          <span>{{ s.interval_min ? `每 ${s.interval_min}m` : (s.cron_expr || '0 9 * * *') }}</span>
+          <span>{{ scheduleLabel(s) }}</span>
           <span>·</span>
           <span>最多 {{ s.max_items }} 条</span>
         </div>
@@ -64,6 +64,7 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
 import { api } from '@/lib/api'
+import { scheduleLabel } from '@/lib/cronTz'
 import type { Subscription } from '@/types/api'
 
 const subs = ref<Subscription[]>([])

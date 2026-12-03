@@ -31,6 +31,7 @@ import { useRouter } from 'vue-router'
 import { NButton, NDataTable, NEmpty, useMessage, NPopconfirm, NSwitch, NTag, type DataTableColumns } from 'naive-ui'
 import { useAuthStore } from '@/store/auth'
 import { api } from '@/lib/api'
+import { scheduleLabel } from '@/lib/cronTz'
 import type { Subscription } from '@/types/api'
 
 const router = useRouter()
@@ -65,9 +66,7 @@ const cols: DataTableColumns<Subscription> = [
   },
   {
     title: '频率', key: 'freq', width: 90,
-    render: (row: Subscription) => row.interval_min
-      ? `每 ${row.interval_min}m`
-      : (row.cron_expr || '0 9 * * *'),
+    render: (row: Subscription) => scheduleLabel(row),
   },
   {
     title: '渠道', key: 'channels', width: 180,
